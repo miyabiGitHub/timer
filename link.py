@@ -3,10 +3,13 @@
 1回の実行が「連鎖の1コマ」。始まったらまず次のコマを予約し、そのあと目標の時刻(毎時28分・58分)に起動先へ合図を送る。
 次のコマは、待ち時間つきの Environment(wait-1 〜 wait-34。数字が待つ分数)で開始を遅らせる。待っている間は実行環境を使わない。
 
-役割(ROLE)は3つ:
-  main   合図を送る連鎖
-  watch  main が止まっていたら動かし直す連鎖(main も watch を見張る。両方が同時に止まらない限り続く)
-  revive 止まっている連鎖を動かすだけ(このリポジトリへの push や、手で実行したとき)
+役割(ROLE):
+  main     合図を送る連鎖
+  watch    30分ごとに、止まっている連鎖を動かし直す連鎖
+  anchor1〜3  6時間ごとに1回だけ動く予備の連鎖。GitHub の障害が長引いて main と watch が両方止まっても、
+           待っているだけの予備は影響を受けないので、障害のあとに全体を動かし直せる
+  revive   止まっている連鎖を動かすだけ(このリポジトリへの push や、手で実行したとき)
+どの回も、始まったときにほかの連鎖が動いているかを確かめ、止まっていれば動かし直す。
 """
 import json
 import os
@@ -23,10 +26,12 @@ SLOT = 30 * 60  # 起動の間隔(秒)
 OFFSET = 28 * 60  # 目標は毎時28分と58分(:00 と :30 の少し前)
 NEAR = 200  # 目標までこの秒数以内なら、目標の時刻まで待ってから合図を送る(それより遠ければすぐ送る)
 LEAD = 20  # 待ち時間が明けてから実行が始まるまでの見込み(秒)
-MAX_WAIT = 34  # 用意してある Environment は wait-1 〜 wait-34
-WATCH_WAIT = 30  # watch の連鎖の間隔(分)
-STALE = 70 * 60  # これより古い「未完了」の実行は、止まっているものとして数えない
-CHAINS = ("main", "watch")
+MAX_WAIT = 34  # 用意してある Environment は wait-1 〜 wait-34 と、予備の連鎖用の wait-120 / wait-240 / wait-360
+LONG = (120, 240, 360)
+# 連鎖ごとの (次の回までの分数, 止まっていたとき動かし直すまでの分数)。main の次の回までの分数は plan() が決める。
+# 予備の3本は、動かし直すまでの分数を2時間ずつずらしてある(4時間未満の障害なら、どれか1本は待っている間にやり過ごせる)
+CHAINS = {"main": (None, 1), "watch": (30, 15), "anchor1": (360, 120), "anchor2": (360, 240), "anchor3": (360, 360)}
+RETRY = (10, 10, 20, 30, 60, 60, 60)  # 予約に失敗したとき、次に試すまでの秒数
 HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"  # github.com(取得できないときの控え)
 
 
@@ -67,7 +72,7 @@ class Api:
         return json.loads(data) if data else {}
 
     def runs(self):
-        return self.call("GET", f"/repos/{self.repo}/actions/workflows/timer.yml/runs?per_page=50").get("workflow_runs", [])
+        return self.call("GET", f"/repos/{self.repo}/actions/workflows/timer.yml/runs?per_page=100").get("workflow_runs", [])
 
     def run(self, run_id):
         return self.call("GET", f"/repos/{self.repo}/actions/runs/{run_id}")
@@ -88,15 +93,18 @@ def created(run):
 
 
 def alive(runs, role, me, now):
-    """その役割の、まだ終わっていない実行(自分を除く。古すぎるものは止まっているとみなして除く)。"""
+    """その役割の、まだ終わっていない実行(自分を除く)。待つはずの時間を40分以上過ぎても終わっていないものは、
+    止まっているとみなして数えない。"""
+    own, restart = CHAINS[role]
+    limit = (max(own or MAX_WAIT, restart) + 40) * 60
     return [r for r in runs if r["id"] != me and r.get("display_title") == role and r.get("status") != "completed"
-            and now - created(r) < STALE]
+            and now - created(r) < limit]
 
 
 def guard(runs, mine, wait, now):
     """連鎖を続けてよいか。だめならその理由(次のコマを予約せずに終わる)。
     待ち時間が効いていないのに続けると、実行が切れ目なく増え続けてしまう。"""
-    if not 1 <= wait <= MAX_WAIT:
+    if not (1 <= wait <= MAX_WAIT or wait in LONG):
         return f"待つ分数が範囲外です: {wait}"
     if now - created(mine) < wait * 60 - 45:
         return f"待ち時間が効いていません(Environment wait-{wait} の設定を確認してください)"
@@ -147,14 +155,15 @@ def main(env=os.environ, now=time.time, sleep=time.sleep, out=print, fire=fire):
     t, ok = now(), True
 
     def dispatch(to, wait):
-        for attempt in range(5):
+        for attempt, pause in enumerate((*RETRY, None)):
             try:
                 api.dispatch(ref, to, wait)
                 out(f"{to} の次の回を予約しました({wait}分後に開始)")
                 return True
             except (OSError, ValueError) as e:
                 out(f"{to} の予約に失敗しました({attempt + 1}回目): {e}")
-                sleep(10)
+                if pause:
+                    sleep(pause)
         return False
 
     for attempt in range(3):  # いまある実行の一覧。取れなければ何もせずに終わる(もう一方の連鎖が動かし直す)
@@ -175,17 +184,17 @@ def main(env=os.environ, now=time.time, sleep=time.sleep, out=print, fire=fire):
         if problem := guard(runs, mine, wait, t):
             out(f"連鎖を止めます: {problem}")
             return 1
-        pause, ahead = plan(t) if role == "main" else (0, WATCH_WAIT)
+        pause, ahead = plan(t) if role == "main" else (0, CHAINS[role][0])
         if any(r["id"] > me for r in alive(runs, role, me, t)):
             out("同じ役割の新しい回が既にあるので、この回からは予約しません")
         else:
             ok = dispatch(role, ahead)
-    for other in CHAINS:  # もう一方の連鎖が止まっていたら動かす
+    for other, (_, restart) in CHAINS.items():  # ほかの連鎖が止まっていたら動かす
         if other != role and not alive(runs, other, me, t):
             out(f"{other} の連鎖が見当たらないので、動かします")
-            ok = dispatch(other, 1 if other == "main" else WATCH_WAIT // 2) and ok
+            ok = dispatch(other, restart) and ok
     if role == "main":
-        sleep(pause)
+        sleep(max(0, t + pause - now()))  # 予約に手間取った分は差し引く
         ok = fire(env.get("TIMER_KEY", ""), env.get("TIMER_TARGET", ""), api.host_keys(), out, sleep) and ok
     return 0 if ok else 1
 
