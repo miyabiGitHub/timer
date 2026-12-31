@@ -1,0 +1,41 @@
+# 30分ごとに、別のリポジトリのワークフローを起動するタイマー。ツールが自動で作成・更新する(手で編集しない)。
+# 仕組みは link.py の冒頭を参照。Settings → Environments の wait-1 〜 wait-34(数字が待つ分数)を消さないこと。
+name: timer
+run-name: ${{ inputs.role || 'revive' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      role:
+        description: "main: 合図を送る連鎖 / watch: 見張りの連鎖 / revive: 止まっている連鎖を動かす"
+        required: false
+        default: revive
+      wait:
+        description: "始まるまで待つ分数(1〜34)"
+        required: false
+        default: "1"
+  push:
+    branches: [main]
+  schedule:
+    - cron: "13 */2 * * *" # GitHub の時刻起動が来れば、止まっている連鎖を動かし直す(来なくても動く)
+
+permissions:
+  actions: write # 次の回の予約(このワークフロー自身の起動)に使う
+
+jobs:
+  link:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 待ち時間つきの Environment。指定した分数だけ開始が遅れ、その間は実行環境を使わない
+    environment: wait-${{ inputs.wait || '1' }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ROLE: ${{ inputs.role || 'revive' }}
+      WAIT: ${{ inputs.wait || '1' }}
+      TIMER_KEY: ${{ inputs.role == 'main' && secrets.TIMER_KEY || '' }}
+      TIMER_TARGET: ${{ inputs.role == 'main' && secrets.TIMER_TARGET || '' }}
+    steps:
+      - name: 連鎖の1コマ
+        run: |
+          git clone --quiet --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" .
+          python3 -u link.py
